@@ -123,6 +123,34 @@ fn watermark_and_background_dialogs() {
     assert_eq!(marks(&h).len(), 2);
 }
 
+/// A text watermark in Chinese keeps OK live and applies, drawn with the generated Type 3
+/// outline fonts — gated on the build having both the interface glyphs and a document CJK face
+/// (CRAFT_FONTS_DIR). What no face draws still warns and keeps OK disabled.
+#[test]
+fn a_chinese_text_watermark_is_offered_when_a_document_face_covers_it() {
+    if crate::support::skip_without_glyphs("a_chinese_text_watermark_is_offered_when_a_document_face_covers_it", "en", "机密文件") {
+        return;
+    }
+    if pdfcraft_fonts::document_japanese_font().is_none() && pdfcraft_fonts::document_hans_fonts().is_empty() {
+        eprintln!("skipping: no CJK document face in this build (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let mut h = harness();
+    h.state_mut().execute("edit.watermark");
+    h.run_steps(2);
+    h.state_mut().marks_draft.wm.text = "机密文件".into();
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(marks(&h), [MarkKind::Watermark]);
+    // What no face draws is still refused: the warning shows and OK waits.
+    h.state_mut().execute("edit.watermark");
+    h.run_steps(2);
+    h.state_mut().marks_draft.wm.text = "机密 😀".into();
+    h.run_steps(2);
+    assert!(h.query_by(|n| n.label().as_deref() == Some("OK") && n.is_disabled()).is_some(), "undrawable text keeps OK disabled");
+}
+
 #[test]
 fn backgrounds_and_watermarks_from_a_file() {
     let mut h = harness();

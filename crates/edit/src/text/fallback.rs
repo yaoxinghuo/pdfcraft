@@ -18,28 +18,37 @@ pub(crate) fn needs_type3(text: &str) -> bool {
 /// The `/Name` of the Type 3 fonts generated for Japanese text.
 const JAPANESE_FONT_NAME: &str = "PCJapanese";
 
+/// The `/Name` of the Type 3 fonts generated for Chinese text (a `Hans` face's outlines).
+const CHINESE_FONT_NAME: &str = "PCChinese";
+
 /// The `/Name` of the Type 3 fonts generated for Hebrew text.
 const HEBREW_FONT_NAME: &str = "PCHebrew";
 
 /// The `/Name` of the Type 3 fonts generated from the bundled Latin (Inter) face.
 const LATIN_FONT_NAME: &str = "PCLatin";
 
-/// Whether `font` is one of those generated fonts (Latin, Japanese or Hebrew): a replacement longer
-/// than one of them is split across several, which read back as one line (see [`same_font`]).
+/// Whether `font` is one of those generated fonts (Latin, Japanese, Chinese or Hebrew): a
+/// replacement longer than one of them is split across several, which read back as one line
+/// (see [`same_font`]).
 pub(super) fn is_type3_fallback(font: &Dict) -> bool {
     font.name(b"Subtype") == Some(b"Type3")
-        && font
-            .name(b"Name")
-            .is_some_and(|n| n == JAPANESE_FONT_NAME.as_bytes() || n == HEBREW_FONT_NAME.as_bytes() || n == LATIN_FONT_NAME.as_bytes())
+        && font.name(b"Name").is_some_and(|n| {
+            n == JAPANESE_FONT_NAME.as_bytes()
+                || n == CHINESE_FONT_NAME.as_bytes()
+                || n == HEBREW_FONT_NAME.as_bytes()
+                || n == LATIN_FONT_NAME.as_bytes()
+        })
 }
 
-/// The generated font's `/Name` and its resource prefix: the bundled Latin face, Hebrew, or the
-/// Japanese ones.
+/// The generated font's `/Name` and its resource prefix: the bundled Latin face, Hebrew, Chinese,
+/// or the Japanese ones.
 fn fallback_names(face: &CraftFont, hebrew: bool) -> (&'static str, &'static str) {
     if hebrew {
         (HEBREW_FONT_NAME, "PCHe")
     } else if face.family == "Inter" {
         (LATIN_FONT_NAME, "PCLat")
+    } else if face.covers("Hans") && !face.covers("Jpan") {
+        (CHINESE_FONT_NAME, "PCZh")
     } else {
         (JAPANESE_FONT_NAME, "PCJp")
     }

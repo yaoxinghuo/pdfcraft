@@ -1,5 +1,5 @@
-use super::marks::{MarkKind, matrix_number, n};
-use super::{Dict, Document, EditError, ObjRef, Object, Stream, literal, win_ansi};
+use super::marks::{MarkKind, matrix_number};
+use super::{Dict, Document, EditError, ObjRef, Object, Stream};
 
 pub(crate) fn page_list(doc: &Document) -> Vec<pdfcraft_model::Page> {
     pdfcraft_model::pages(doc)
@@ -436,14 +436,13 @@ pub(crate) fn undrawable(c: char) -> EditError {
     EditError::Invalid(undrawable_message(c))
 }
 
-/// The wording of the refusal for text with `c`, which the standard fonts can't draw.
+/// The wording of the refusal for mark text with `c`, which nothing in this build can draw: the
+/// standard fonts can't encode it and no fallback face has its outline (builds with craft-fonts
+/// — official releases included — draw CJK marks with generated outline fonts).
 pub fn undrawable_message(c: char) -> String {
-    format!("the standard fonts can't draw \"{c}\" (U+{:04X}); only Western European characters can be added as text for now", u32::from(c))
-}
-
-pub(crate) fn text_op(x: f64, y: f64, text: &str) -> Vec<u8> {
-    let mut v = format!("1 0 0 1 {} {} Tm ", n(x), n(y)).into_bytes();
-    v.extend(literal(&win_ansi(text)));
-    v.extend_from_slice(b" Tj\n");
-    v
+    format!(
+        "the mark's fonts can't draw \"{c}\" (U+{:04X}): the standard fonts can't encode it and this build has no fallback face for it \
+         (official releases include PdfCraft's fallback fonts; to build them in, set CRAFT_FONTS_DIR to a craft-fonts checkout)",
+        u32::from(c)
+    )
 }

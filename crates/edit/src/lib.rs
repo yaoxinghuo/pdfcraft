@@ -18,12 +18,15 @@
 //! marked-content sequences before the new mark.
 //!
 //! Text uses standard Helvetica (WinAnsi) added to the page resources as `/PCHelv`; headers and
-//! footers may use standard Times (`/PCTimes`) or Courier (`/PCCour`) instead (#3754).
+//! footers may use standard Times (`/PCTimes`) or Courier (`/PCCour`) instead (#3754). Characters
+//! the standard face can't encode are drawn with generated Type 3 outline fonts from the
+//! craft-fonts fallback faces (the same mechanism rewritten text uses), one shared set of font
+//! objects per mark, named under each page's own resource names.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, Stream};
-use pdfcraft_fonts::{helvetica_width, literal, win_ansi};
+use pdfcraft_fonts::literal;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum EditError {
