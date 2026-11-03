@@ -46,12 +46,15 @@ use editor::layout_draft;
 pub use editor::{TextEditLayout, TextEditorFont, register_text_font, text_edit_layout, text_editor_fonts};
 #[cfg(test)]
 pub(crate) use fallback::SOURCE_SPACE_CALLS;
-use fallback::{
-    MAX_TYPE3_GLYPHS, Type3Glyph, fallback_face, needs_type3, no_fallback_font, no_glyph_for, same_base_font, same_font, source_encodes,
-    source_family, source_program, source_show, source_space, source_width, type3_faces, type3_glyph, write_type3_glyphs,
-};
+/// Page marks (watermarks, headers and footers) draw text the standard fonts can't encode with
+/// the same generated Type 3 outline fonts as rewritten text.
+pub(crate) use fallback::{MAX_TYPE3_GLYPHS, Type3Glyph, type3_glyph, write_type3_glyphs};
 #[cfg(test)]
 use fallback::{add_type3_font, is_type3_fallback};
+use fallback::{
+    fallback_face, needs_type3, no_fallback_font, no_glyph_for, same_base_font, same_font, source_encodes, source_family, source_program,
+    source_show, source_space, source_width, type3_faces,
+};
 use interp::{Origin, Paint, union};
 use lines::page_dict;
 pub(crate) use lines::{FormBudget, content_streams, content_streams_within, dict_in_place, form_call, resource_dict, rewritten_contents, splice};

@@ -2903,6 +2903,26 @@ fn watermarks_move_from_the_page_centre_through_tools() {
     assert!(matches!(a.call("doc_watermark", &json!({ "doc": doc, "text": "X", "offset_x": "left" })), Err(ToolError::InvalidArgs(_))));
 }
 
+/// Watermarks and headers in Chinese go through the tools too, drawn with the generated
+/// Type 3 outline fonts (their ToUnicode reads the characters back through `text_extract`) —
+/// gated on the build having a document CJK face (CRAFT_FONTS_DIR).
+#[test]
+fn cjk_marks_through_tools() {
+    if pdfcraft_fonts::document_japanese_font().is_none() && pdfcraft_fonts::document_hans_fonts().is_empty() {
+        eprintln!("skipping: no CJK document face in this build (set CRAFT_FONTS_DIR to a craft-fonts checkout)");
+        return;
+    }
+    let dir = workdir("cjk-marks");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "doc_watermark", json!({ "doc": doc, "pages": [1], "text": "机密文件" }));
+    let text = page_text(&mut a, doc);
+    assert!(text[0].contains("机密文件"), "{text:?}");
+    ok(&mut a, "doc_header_footer", json!({ "doc": doc, "header_center": "第 <<1>> 页" }));
+    let text = page_text(&mut a, doc);
+    assert!(text[0].contains('第') && text[0].contains('页'), "{text:?}");
+}
+
 #[test]
 fn exporting_images_and_text_through_tools() {
     let dir = workdir("export");

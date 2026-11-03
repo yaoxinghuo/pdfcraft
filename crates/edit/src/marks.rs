@@ -1,4 +1,9 @@
-use super::{Document, EditError, Object, Rgb, added};
+use std::collections::HashMap;
+
+use pdfcraft_fonts::Std14;
+
+use super::{Dict, Document, EditError, ObjRef, Object, Rgb, added, literal, undrawable};
+use crate::text::{MAX_TYPE3_GLYPHS, Type3Glyph, type3_glyph, write_type3_glyphs};
 
 /// The kinds of page marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,13 +66,14 @@ impl Default for HeaderFooter {
 }
 
 impl HeaderFooter {
-    /// The first character [`add_header_footer`] would refuse, because the standard fonts can't
-    /// draw it (#125). Tokens only add ASCII (Bates prefixes and suffixes are part of the
-    /// template), so checking the templates, split as `expand`'s output is, covers every page
-    /// (and a `\r` that would be drawn is refused too). The dialog asks this too, so its preview
-    /// never offers text that applying refuses (#2013).
+    /// The first character [`add_header_footer`] would refuse: outside WinAnsiEncoding and not
+    /// drawable by any face this build has (#125; builds with craft-fonts draw CJK marks with
+    /// generated outline fonts). Tokens only add ASCII (Bates prefixes and suffixes are part of
+    /// the template), so checking the templates covers every page (and a `\r` that would be
+    /// drawn is refused too). The dialog asks this too, so its preview never offers text that
+    /// applying refuses (#2013).
     pub fn first_undrawable(&self) -> Option<char> {
-        self.text.iter().flat_map(|t| t.lines()).find_map(pdfcraft_fonts::first_non_win_ansi)
+        self.text.iter().find_map(|t| mark_undrawable(t))
     }
 
     /// The room the header and the footer take at the top and the bottom of a page, in points:
@@ -139,12 +145,13 @@ pub struct Watermark {
 }
 
 impl Watermark {
-    /// The first character of a text watermark [`add_watermark`] would refuse, because the
-    /// standard fonts can't draw it (#125). A picture watermark draws no text.
+    /// The first character of a text watermark [`add_watermark`] would refuse: outside
+    /// WinAnsiEncoding and not drawable by any face this build has (#125; builds with
+    /// craft-fonts draw CJK with generated outline fonts). A picture watermark draws no text.
     pub fn first_undrawable(&self) -> Option<char> {
         match self.source {
             Some(_) => None,
-            None => self.text.trim().lines().find_map(pdfcraft_fonts::first_non_win_ansi),
+            None => mark_undrawable(self.text.trim()),
         }
     }
 }
@@ -205,10 +212,11 @@ pub(crate) fn picture(src: &MarkSource, page: (f64, f64), scale: f64, rotation: 
     format!("{} {} {} {} {} {} cm\n{place}\n/PCPic{} Do\n", n(c), n(s), n(-s), n(c), n(cx), n(cy), src.xobject.num)
 }
 
-/// Register a mark picture in the page's own resources (`/PCPic<num>`).
+/// Register a mark picture in the page's own resources (`/PCPic<num>`). The resource copy starts
+/// from `page.dict`, which already has inherited attributes filled in, so a page that inherits
+/// its whole `/Resources` keeps the inherited entries instead of masking them.
 pub(crate) fn add_picture_resource(doc: &mut Document, page: &pdfcraft_model::Page, src: &MarkSource) -> Result<(), EditError> {
-    let p = doc.get(page.obj).as_dict().cloned().unwrap_or_default();
-    let mut res = p.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let mut xo = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
     xo.set(format!("PCPic{}", src.xobject.num).into_bytes(), Object::Ref(src.xobject));
     res.set(b"XObject".to_vec(), Object::Dict(xo));
@@ -319,4 +327,223 @@ mod expand_tests {
         assert_eq!(expand("<< <<1>>", 3, 9, 1, &cx), "<< 3");
         assert_eq!(expand("<<x>> <<1>>", 3, 9, 1, &cx), "<<x>> 3");
     }
+}
+
+/// A mark's non-WinAnsi characters as generated Type 3 font objects, written once into the
+/// document and shared by every page the mark lands on; [`register_mark_fonts`] names them in
+/// each page's own resources (the names differ only where a page already uses a base name).
+pub(crate) struct MarkGlyphs {
+    /// The faces used, in the order the text first took a character from each.
+    groups: Vec<MarkGroup>,
+    /// Character → (group, font slot in the group, code there).
+    at: HashMap<char, (usize, usize, u8)>,
+    /// Character → advance in em units (the Type 3 font's own `/Widths` basis).
+    widths: HashMap<char, f64>,
+}
+
+/// The generated fonts of one face a mark uses.
+struct MarkGroup {
+    /// The canonical names `write_type3_glyphs` used (`PCJp`, `PCJp1`, …; `PCZh`, …; `PCLat`, …).
+    bases: Vec<String>,
+    /// The shared font objects; parallel to `bases`.
+    objects: Vec<ObjRef>,
+}
+
+impl MarkGlyphs {
+    /// `c`'s generated glyph: (group, font slot, code). `None` for WinAnsi characters.
+    fn code(&self, c: char) -> Option<(usize, usize, u8)> {
+        self.at.get(&c).copied()
+    }
+
+    /// `c`'s advance in em units.
+    fn width(&self, c: char) -> Option<f64> {
+        self.widths.get(&c).copied()
+    }
+}
+
+/// Whether `face`'s outlines can draw `c`: the same test the generated-font build applies, so
+/// `first_undrawable` and the page writers refuse exactly the same characters (#2013).
+fn face_draws(face: &pdfcraft_fonts::CraftFont, c: char) -> bool {
+    matches!(type3_glyph(face, c), Ok(Some(_)))
+}
+
+/// The faces a mark's text may draw with, best first: the Japanese document faces for the
+/// mark's weight (`serif` picks the Mincho faces first, for Times-styled headers), the Chinese
+/// `Hans` faces, then the bundled Latin face. A character only a Hans face draws — a
+/// Simplified-Chinese-only character — marks the text as Chinese, so those faces lead instead
+/// and the whole mark keeps Chinese forms rather than mixing the Japanese variants in.
+fn mark_faces(text: &str, serif: bool) -> Vec<&'static pdfcraft_fonts::CraftFont> {
+    let jpan = pdfcraft_fonts::document_japanese_fonts_for_style(serif, false);
+    let hans = pdfcraft_fonts::document_hans_fonts();
+    let prefer_hans = text
+        .chars()
+        .any(|c| !pdfcraft_fonts::win_ansi_encodable(c) && hans.iter().any(|f| face_draws(f, c)) && !jpan.iter().any(|f| face_draws(f, c)));
+    let (first, second) = if prefer_hans { (hans, jpan) } else { (jpan, hans) };
+    first.into_iter().chain(second).chain(pdfcraft_fonts::document_latin_fonts(false)).collect()
+}
+
+/// The first character of mark `text` nothing in this build draws: outside WinAnsiEncoding and
+/// not drawable by any mark face. A `\r\n` is a line break, but a lone `\r` is refused like any
+/// other undrawable character — `str::lines` would silently split on it too, changing the text.
+fn mark_undrawable(text: &str) -> Option<char> {
+    let mut faces = None;
+    for piece in text.split("\r\n") {
+        if piece.contains('\r') {
+            return Some('\r');
+        }
+        let undrawable = piece.lines().flat_map(str::chars).find(|c| {
+            !pdfcraft_fonts::win_ansi_encodable(*c) && !faces.get_or_insert_with(|| mark_faces(text, false)).iter().any(|f| face_draws(f, *c))
+        });
+        if undrawable.is_some() {
+            return undrawable;
+        }
+    }
+    None
+}
+
+/// The glyphs a mark needs for `text`, or `None` when the standard fonts draw all of it: every
+/// non-WinAnsi character's outline from the first of [`mark_faces`] that has it, one generated
+/// font set per face, shared by every page. All outlines are read before any font object is
+/// written, so a character no face draws refuses the mark unchanged — with the same answer
+/// `first_undrawable` gave (#2013).
+pub(crate) fn mark_glyphs(doc: &mut Document, text: &str, serif: bool) -> Result<Option<MarkGlyphs>, EditError> {
+    let faces = mark_faces(text, serif);
+    let mut per_face: Vec<Vec<Type3Glyph>> = faces.iter().map(|_| Vec::new()).collect();
+    let mut who = HashMap::new();
+    let mut widths = HashMap::new();
+    for piece in text.split("\r\n") {
+        // A lone CR is refused like `mark_undrawable` refuses it (#2013 keeps them in step);
+        // `str::lines` would silently split on it too, changing the text.
+        if piece.contains('\r') {
+            return Err(undrawable('\r'));
+        }
+        for ch in piece.lines().flat_map(str::chars) {
+            if pdfcraft_fonts::win_ansi_encodable(ch) || who.contains_key(&ch) {
+                continue;
+            }
+            let mut taken = false;
+            for (i, face) in faces.iter().enumerate() {
+                let Ok(Some((path, width))) = type3_glyph(face, ch) else { continue };
+                let Some(glyphs) = per_face.get_mut(i) else { continue };
+                let code = u8::try_from(glyphs.len() % MAX_TYPE3_GLYPHS + 1)
+                    .map_err(|_| EditError::Invalid("the mark text has too many unique characters".into()))?;
+                glyphs.push(Type3Glyph { code, ch, path, width });
+                who.insert(ch, i);
+                widths.insert(ch, width);
+                taken = true;
+                break;
+            }
+            if !taken {
+                return Err(undrawable(ch));
+            }
+        }
+    }
+    if who.is_empty() {
+        return Ok(None);
+    }
+    let mut groups = Vec::new();
+    let mut at = HashMap::with_capacity(who.len());
+    for (face, glyphs) in faces.iter().zip(per_face) {
+        if glyphs.is_empty() {
+            continue;
+        }
+        // The fonts land in a scratch resource dict and are promoted to shared objects, so
+        // every page can name the same font objects under its own free names.
+        let mut scratch = Dict::new();
+        let fb = write_type3_glyphs(doc, &mut scratch, face, false, glyphs, MAX_TYPE3_GLYPHS);
+        let mut objects = Vec::with_capacity(fb.names.len());
+        for name in &fb.names {
+            let Some(font) = scratch.get(name.as_bytes()).cloned() else {
+                return Err(EditError::Invalid("a generated mark font is missing".into()));
+            };
+            objects.push(doc.add(font));
+        }
+        let gi = groups.len();
+        for (ch, (slot, code)) in fb.codes {
+            at.insert(ch, (gi, slot, code));
+        }
+        groups.push(MarkGroup { bases: fb.names, objects });
+    }
+    Ok(Some(MarkGlyphs { groups, at, widths }))
+}
+
+/// Name the mark's shared generated fonts in `page`'s own resources — under each base name
+/// still free there, `<base>_1`, `<base>_2`, … where the page already uses it — and return the
+/// per-page names in group order (each group parallel to its font slots). The copy starts from
+/// `page.dict` (inherited attributes filled in), so a page that inherits `/Resources` keeps the
+/// inherited entries rather than masking them.
+pub(crate) fn register_mark_fonts(doc: &mut Document, page: &pdfcraft_model::Page, glyphs: &MarkGlyphs) -> Result<Vec<Vec<String>>, EditError> {
+    let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let mut fonts = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+    let mut names = Vec::with_capacity(glyphs.groups.len());
+    for group in &glyphs.groups {
+        let mut slots = Vec::with_capacity(group.objects.len());
+        for (base, obj) in group.bases.iter().zip(&group.objects) {
+            let mut name = base.clone();
+            let mut suffix = 0usize;
+            while fonts.contains(name.as_bytes()) {
+                suffix = suffix.saturating_add(1);
+                name = format!("{base}_{suffix}");
+            }
+            fonts.set(name.clone().into_bytes(), Object::Ref(*obj));
+            slots.push(name);
+        }
+        names.push(slots);
+    }
+    res.set(b"Font".to_vec(), Object::Dict(fonts));
+    doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
+    Ok(names)
+}
+
+/// The WinAnsi byte `c` shows as in a standard font (a tab is drawn as a space, like `win_ansi`).
+fn mark_byte(c: char) -> u8 {
+    if c == '\t' { b' ' } else { pdfcraft_fonts::win_ansi_byte(c).unwrap_or(b' ') }
+}
+
+/// The width `line` draws at `size` in the mark's fonts: the standard face's advance for
+/// WinAnsi characters, the generated glyph's own advance for the rest.
+pub(crate) fn mark_width(line: &str, size: f64, face: Std14, glyphs: Option<&MarkGlyphs>) -> f64 {
+    line.chars()
+        .map(|c| {
+            if pdfcraft_fonts::win_ansi_encodable(c) {
+                face.advance(mark_byte(c), size)
+            } else {
+                glyphs.and_then(|g| g.width(c)).unwrap_or(0.0) * size
+            }
+        })
+        .sum()
+}
+
+/// The ops drawing `line` at (`x`, `y`): a `Tm`, then a `Tf`/`Tj` pair per maximal run of one
+/// font — `std_name` (the mark's standard face, at `size`) for WinAnsi characters and the
+/// page's names for the generated fonts ([`register_mark_fonts`]) for the rest.
+pub(crate) fn mark_line_ops(x: f64, y: f64, std_name: &str, size: f64, line: &str, glyphs: Option<&MarkGlyphs>, names: &[Vec<String>]) -> Vec<u8> {
+    let mut ops = format!("1 0 0 1 {} {} Tm ", n(x), n(y)).into_bytes();
+    for (name, bytes) in mark_runs(line, std_name, glyphs, names) {
+        ops.extend(format!("/{name} {} Tf ", n(size)).into_bytes());
+        ops.extend(literal(&bytes));
+        ops.extend_from_slice(b" Tj\n");
+    }
+    ops
+}
+
+/// `line` as (font resource name, bytes) runs: WinAnsi encodable characters use `std_name`, the
+/// others the generated font's name in the page's resources. A character no face drew is
+/// skipped — `first_undrawable`/`mark_glyphs` have already refused it.
+fn mark_runs(line: &str, std_name: &str, glyphs: Option<&MarkGlyphs>, names: &[Vec<String>]) -> Vec<(String, Vec<u8>)> {
+    let mut runs: Vec<(String, Vec<u8>)> = Vec::new();
+    for ch in line.chars() {
+        let (name, byte) = if pdfcraft_fonts::win_ansi_encodable(ch) {
+            (std_name.to_string(), mark_byte(ch))
+        } else {
+            let Some((gi, slot, code)) = glyphs.and_then(|g| g.code(ch)) else { continue };
+            let Some(name) = names.get(gi).and_then(|g| g.get(slot)) else { continue };
+            (name.clone(), code)
+        };
+        match runs.last_mut() {
+            Some((n, b)) if *n == name => b.push(byte),
+            _ => runs.push((name, vec![byte])),
+        }
+    }
+    runs
 }

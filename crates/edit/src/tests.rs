@@ -5348,12 +5348,15 @@ fn header_and_watermark_drawability_matches_what_applying_refuses() {
         ..HeaderFooter::default()
     };
     for (text, refused) in [
-        ("Страница <<1>> из 1 / Page <<1>> of 1", Some('С')),
+        // Cyrillic and Greek draw with the bundled Latin face's generated outlines; an emoji
+        // still has no face.
+        ("Страница <<1>> из 1 / Page <<1>> of 1", None),
         ("TEST-001 <<Page 1 of n>>", None),
         ("Café — 5€ ™ <<Bates Number#6#1#ACME-#>>", None),
         ("Left\r\nRight", None),
         ("A\rB", Some('\r')),
-        ("line one\nΕλληνικά", Some('Ε')),
+        ("line one\nΕλληνικά", None),
+        ("line one\n😀", Some('😀')),
     ] {
         let hf = footer(text);
         assert_eq!(hf.first_undrawable(), refused, "{text:?}");
@@ -5379,13 +5382,11 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
     let text = AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: "日本語のテキスト".into(), ..AddedText::default() };
     let err = add_content(&mut doc, 0, &Content::Text(text)).unwrap_err().to_string();
     assert!(err.contains("\"日\" (U+65E5)"), "{err}");
-    let hf = HeaderFooter {
-        text: ["Ελληνικά".into(), String::new(), String::new(), String::new(), String::new(), String::new()],
-        ..HeaderFooter::default()
-    };
-    assert!(add_header_footer(&mut doc, &[0, 1], &hf, true, &cx()).unwrap_err().to_string().contains("U+0395"));
-    let wm = Watermark { text: "机密".into(), ..Watermark::default() };
-    assert!(add_watermark(&mut doc, &[0], &wm, true).unwrap_err().to_string().contains("U+673A"));
+    let hf =
+        HeaderFooter { text: ["😀".into(), String::new(), String::new(), String::new(), String::new(), String::new()], ..HeaderFooter::default() };
+    assert!(add_header_footer(&mut doc, &[0, 1], &hf, true, &cx()).unwrap_err().to_string().contains("U+1F600"));
+    let wm = Watermark { text: "😀".into(), ..Watermark::default() };
+    assert!(add_watermark(&mut doc, &[0], &wm, true).unwrap_err().to_string().contains("U+1F600"));
     let after: Vec<Vec<String>> = (0..3).map(|p| streams(&reopen(&doc), p)).collect();
     assert_eq!(before, after, "a refused edit changes nothing");
     // Western European text, including what only WinAnsi (not Latin-1) has, still works.
@@ -5432,6 +5433,84 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
         assert!(err.contains("U+4E2D"), "{err}");
         update_content(&mut doc, 0, n, &Content::Text(arabic("ب"))).unwrap();
     }
+}
+
+/// Marks whose text the standard fonts can't encode draw the rest with generated Type 3
+/// outline fonts — the same mechanism rewritten text uses — one shared font object set named
+/// under each page's own resource names, with a ToUnicode that gives the characters back.
+/// Gated on the build having a CJK face (CRAFT_FONTS_DIR).
+#[test]
+fn marks_with_cjk_text_use_generated_type3_fonts() {
+    if pdfcraft_fonts::document_japanese_font().is_none() && pdfcraft_fonts::document_hans_fonts().is_empty() {
+        eprintln!("skipping: no CJK face in this build (set CRAFT_FONTS_DIR to a craft-fonts checkout)");
+        return;
+    }
+    // A Simplified-only character picks the Hans face, so the whole mark draws with it.
+    let cjk_fonts = |doc: &Document, page: usize| -> Vec<(Vec<u8>, Object, Dict)> {
+        let fonts = page_fonts(doc, &pdfcraft_model::pages(doc)[page]);
+        fonts
+            .iter()
+            .filter(|(_, f)| doc.resolve(f).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Type3")))
+            .map(|(name, f)| (name.clone(), f.clone(), doc.resolve(f).as_dict().cloned().unwrap()))
+            .collect()
+    };
+    let to_unicode = |doc: &Document, font: &Dict| -> String {
+        let r = font.get(b"ToUnicode").and_then(Object::as_ref).expect("Type 3 ToUnicode");
+        let Object::Stream(s) = &*doc.get(r) else { panic!("ToUnicode stream") };
+        String::from_utf8(s.decoded().unwrap()).unwrap()
+    };
+    let mut doc = fixture();
+    let wm = Watermark { text: "机密文件 Confidential".into(), ..Watermark::default() };
+    assert_eq!(wm.first_undrawable(), None);
+    add_watermark(&mut doc, &[0], &wm, false).unwrap();
+    let doc = reopen(&doc);
+    let mark = streams(&doc, 0).into_iter().find(|c| c.contains("/PCMark /Watermark")).expect("the watermark stream");
+    // The Latin run still uses the standard face; the CJK runs use the generated font, which
+    // is the page's own resource name for the shared Type 3 object. The space is WinAnsi, so
+    // the Latin run is "( Confidential)".
+    assert!(mark.contains("PCHelv") && mark.contains("( Confidential)"), "{mark}");
+    let cjk = cjk_fonts(&doc, 0);
+    assert!(!cjk.is_empty(), "generated Type 3 fonts for the CJK runs: {cjk:?}");
+    for (name, _, _) in &cjk {
+        assert!(mark.contains(&format!("/{} ", String::from_utf8_lossy(name))), "{mark}");
+    }
+    // One font per face a run used, so the four characters may sit in more than one map.
+    for code in ["673A", "5BC6", "6587", "4EF6"] {
+        assert!(cjk.iter().any(|(_, _, f)| to_unicode(&doc, f).contains(code)), "U+{code} in a ToUnicode map");
+    }
+    // The same font objects are shared by every page the mark lands on; each page names them
+    // with its own free name.
+    let mut doc = fixture();
+    add_watermark(&mut doc, &[0, 1], &Watermark { text: "内部资料".into(), ..Watermark::default() }, false).unwrap();
+    let doc = reopen(&doc);
+    let (a, b) = (cjk_fonts(&doc, 0), cjk_fonts(&doc, 1));
+    assert!(!a.is_empty() && a.len() == b.len(), "{a:?} {b:?}");
+    let refs = |v: &[(Vec<u8>, Object, Dict)]| {
+        let mut r: Vec<_> = v.iter().filter_map(|(_, o, _)| o.as_ref()).collect();
+        r.sort();
+        r
+    };
+    assert_eq!(refs(&a), refs(&b), "the same shared font objects on both pages");
+    // And a Chinese header, drawn with a generated face and a ToUnicode that gives 第 and 页 back.
+    let mut doc = fixture();
+    let mut hf = HeaderFooter::default();
+    hf.text[1] = "第 <<1>> 页".into();
+    assert_eq!(hf.first_undrawable(), None);
+    add_header_footer(&mut doc, &[0], &hf, false, &cx()).unwrap();
+    let doc = reopen(&doc);
+    let mark = streams(&doc, 0).into_iter().find(|c| c.contains("/PCMark /HeaderFooter")).expect("the header stream");
+    assert!(mark.contains("( 1 )"), "the expanded page number uses the standard face: {mark}");
+    let cjk = cjk_fonts(&doc, 0);
+    assert!(!cjk.is_empty(), "{cjk:?}");
+    for code in ["7B2C", "9875"] {
+        assert!(cjk.iter().any(|(_, _, f)| to_unicode(&doc, f).contains(code)), "U+{code} in a ToUnicode map");
+    }
+    // What no face draws is still refused, and changes nothing.
+    let mut doc = fixture();
+    let wm = Watermark { text: "机密 😀".into(), ..Watermark::default() };
+    assert_eq!(wm.first_undrawable(), Some('😀'));
+    assert!(add_watermark(&mut doc, &[0], &wm, true).is_err());
+    assert!(!doc.is_modified(), "a refused watermark leaves the document alone");
 }
 
 fn xobject(doc: &Document, page: usize, name: &[u8]) -> Option<pdfcraft_cos::ObjRef> {

@@ -43,6 +43,14 @@ pub fn ui_chinese_fonts() -> Vec<&'static CraftFont> {
     CRAFT_FONTS.iter().filter(|f| f.covers("Hans")).collect()
 }
 
+/// The `Hans` craft-fonts faces for Chinese text written into PDFs, in manifest order (the same
+/// faces [`ui_chinese_fonts`] lists: the interface face's outlines draw document text too, as the
+/// Japanese UI faces' already do). Empty without craft-fonts or a Chinese face in it; the native
+/// face is never in the web build's payload.
+pub fn document_hans_fonts() -> Vec<&'static CraftFont> {
+    ui_chinese_fonts()
+}
+
 /// The `Arab` craft-fonts faces for Arabic-script interface text (file names, document titles),
 /// in manifest order. Empty when built without craft-fonts or when it has no Arabic face.
 pub fn ui_arabic_fonts() -> Vec<&'static CraftFont> {
