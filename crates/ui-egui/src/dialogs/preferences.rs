@@ -147,7 +147,7 @@ impl PrefsDraft {
             reopen_last_session: false,
             restore_last_view: true,
             reload_changed_files: true,
-            update_check_at_start: true,
+            update_check_at_start: false,
             show_secured_notice: true,
             recent_limit: crate::RECENT_FILES_DEFAULT,
             system_title_bar: false,

@@ -249,7 +249,7 @@ impl PdfCraftApp {
                 use std::io::Read;
                 std::fs::File::open(p).and_then(|f| {
                     let mut bytes = Vec::new();
-                    f.take((16 << 20) + 1).read_to_end(&mut bytes)?;
+                    f.take((64 << 20) + 1).read_to_end(&mut bytes)?;
                     Ok(bytes)
                 })
             } else {

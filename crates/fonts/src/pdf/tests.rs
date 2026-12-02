@@ -541,14 +541,14 @@ fn a_full_cid_map_reads_behind_one_or_two_filters() {
 }
 
 /// The editor's program read holds every filter stage to the program's limit: a program behind
-/// ASCIIHex and Flate whose Flate stage would make 24 MiB stops at 16 MiB, charged that and what
-/// the hex stage made, where the stages' total alone would let it make all 24 MiB. A program
-/// within the limit behind the same two filters reads (see also
+/// ASCIIHex and Flate whose Flate stage would make 1.5 times the limit stops at the limit,
+/// charged that and what the hex stage made, where the stages' total alone would let it make it
+/// all. A program within the limit behind the same two filters reads (see also
 /// `an_editors_program_reads_behind_ascii_hex_and_flate_within_its_limit`).
 #[test]
 fn an_editors_program_read_holds_each_stage_to_its_limit() {
     let mut doc = Document::new_empty();
-    let flate = Stream::flate(Dict::new(), &vec![b' '; 24 << 20]);
+    let flate = Stream::flate(Dict::new(), &vec![b' '; MAX_SFNT + MAX_SFNT / 2]);
     let hex: Vec<u8> = flate.raw.iter().flat_map(|b| format!("{b:02X}").into_bytes()).chain(*b">").collect();
     let mut dict = Dict::new();
     dict.set(b"Filter".to_vec(), Object::Array(vec![Object::name("ASCIIHexDecode"), Object::name("FlateDecode")]));

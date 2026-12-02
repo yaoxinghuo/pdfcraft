@@ -369,7 +369,7 @@ impl PdfCraftApp {
             last_session: Default::default(),
             session_keeper: Default::default(),
             reload_changed_files: true,
-            update_check_at_start: true,
+            update_check_at_start: false,
             at_exit: None,
             startup_time: None,
             show_secured_notice: true,

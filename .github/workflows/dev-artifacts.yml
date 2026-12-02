@@ -1,0 +1,44 @@
+# Dev/test artifact builds for this fork: a self-contained Windows packaging run that needs no
+# release secrets (binaries are left unsigned; sign.ps1 only warns). For personal testing of the
+# `personal` branch; not part of the upstream shared-workflow CI set.
+name: Dev artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [personal]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out craft-fonts (CJK faces are an optional build input)
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          # Same pinned revision as .github/workflows/release.yml.
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+      - name: Install WiX (MSI packaging)
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Package (x64, unsigned)
+        shell: pwsh
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          PDFCRAFT_BUILD_LABEL: dev.${{ github.run_number }}
+        run: packaging/windows/package.ps1 -Arch x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfcraft-windows-x64
+          path: dist/release/
+          retention-days: 14

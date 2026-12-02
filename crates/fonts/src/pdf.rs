@@ -191,7 +191,7 @@ pub fn embedded_sfnt(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
 }
 
 /// The largest embedded sfnt program read for the editor.
-const MAX_SFNT: usize = 16 << 20;
+const MAX_SFNT: usize = 64 << 20;
 
 /// [`embedded_sfnt`], decoding against `budget`, which an enumeration of a page's fonts shares:
 /// each program decoded is charged whether or not it turns out to be usable, and so are the
