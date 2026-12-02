@@ -1,15 +1,16 @@
 //! Shaped text written into a PDF: each distinct shaped cluster (a letter with its marks, and the
 //! text it stands for) becomes one glyph of a Type 3 font drawn from the craft-fonts face's
 //! outlines, with a `/ToUnicode` map so copy and search get each character once. No font file is
-//! embedded. Add text writes Arabic, Hebrew and Thai with it; text boxes, Fill & Sign text, form
-//! fields, headers, footers and watermarks write Thai with it, beside the standard font that
-//! draws the rest ([`thai_pieces`]).
+//! embedded. Add text writes Arabic, Hebrew and Thai with it; text boxes, Fill & Sign text and
+//! form fields write Thai with it; headers, footers and watermarks write Thai, CJK and the
+//! bundled Inter face's extra letters with it ([`mark_pieces`]), beside the standard font that
+//! draws the rest.
 
 use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{Dict, Document, Object, PdfString, Stream};
 
-use crate::{GlyphError, GlyphOutline, ShapedCluster, ShapedScript, latin_has, literal, shape_latin, shape_thai, shaped_glyph};
+use crate::{GlyphError, GlyphOutline, ShapedCluster, ShapedScript, latin_has, literal, shape_cjk, shape_latin, shape_thai, shaped_glyph};
 
 /// Most glyphs in one Type 3 font: its codes are single bytes, 1–240. Text gets one such font per
 /// 240 distinct clusters it needs.
@@ -18,6 +19,31 @@ pub const GLYPHS_PER_FONT: usize = 240;
 /// The Thai block (U+0E00–U+0E7F): letters, vowels, tone marks, digits and signs.
 pub fn is_thai(c: char) -> bool {
     matches!(u32::from(c), 0x0E00..=0x0E7F)
+}
+
+/// Han ideographs, kana, hangul, CJK symbols and their full- and half-width forms: the text a
+/// CJK document face draws. Whether a face actually covers a character is [`crate::cjk_has`]'s
+/// question — a face has most of these, not all of them.
+pub fn is_cjk(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x1100..=0x11FF   // Hangul Jamo
+            | 0x2E80..=0x2FDF // CJK and Kangxi radicals
+            | 0x2FF0..=0x2FFF // ideographic description
+            | 0x3000..=0x30FF // CJK symbols, punctuation, hiragana, katakana
+            | 0x3190..=0x31FF // kanbun, bopomofo, strokes, katakana extensions
+            | 0x3200..=0x33FF // enclosed CJK, CJK compatibility
+            | 0x3400..=0x4DBF // extension A
+            | 0x4E00..=0x9FFF // unified ideographs
+            | 0xAC00..=0xD7AF // hangul syllables
+            | 0xF900..=0xFAFF // compatibility ideographs
+            | 0xFE30..=0xFE4F // CJK compatibility forms
+            | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
+            | 0x20000..=0x2A6DF // extension B
+            | 0x2A700..=0x2EBEF // extensions C–F
+            | 0x2F800..=0x2FA1F // compatibility supplement
+            | 0x30000..=0x323AF // extensions G and H
+    )
 }
 
 /// Thai vowel signs and tone marks drawn on the consonant before them, and Sara Am, which the
@@ -34,6 +60,17 @@ pub fn thai_message(e: GlyphError, text: &str) -> String {
             .into(),
         GlyphError::Missing => format!("the Thai font can't show \"{text}\""),
         GlyphError::TooComplex => "the Thai glyphs are too complex; use shorter text".into(),
+    }
+}
+
+/// Why CJK text can't be drawn, for a message an agent or user can act on.
+pub fn cjk_message(e: GlyphError, text: &str) -> String {
+    match e {
+        GlyphError::NoFont => "CJK text needs a Chinese, Japanese or Korean font, and this build has none; rebuild with CRAFT_FONTS_DIR \
+                               pointing to a craft-fonts checkout with a CJK face"
+            .into(),
+        GlyphError::Missing => format!("the CJK fonts can't show \"{text}\""),
+        GlyphError::TooComplex => "the CJK glyphs are too complex; use shorter text".into(),
     }
 }
 
@@ -54,13 +91,15 @@ pub fn latin_message(e: GlyphError, text: &str) -> String {
 
 /// `line` split as a generated appearance draws it, in typing order: with `thai`, its Thai runs
 /// shaped with the Thai face; with `latin`, its runs of [`latin_fallback`] characters shaped with
-/// the bundled Inter face; and the text between them, left to the standard font. An error when a
-/// run can't be shaped (no Thai face, a missing character).
-pub fn fallback_pieces(line: &str, thai: bool, latin: bool) -> Result<Vec<Piece>, GlyphError> {
+/// the bundled Inter face; with `cjk`, its [`is_cjk`] runs drawn from the CJK document faces; and
+/// the text between them, left to the standard font. An error when a run can't be shaped (a
+/// missing face, a missing character).
+pub fn fallback_pieces(line: &str, thai: bool, latin: bool, cjk: bool) -> Result<Vec<Piece>, GlyphError> {
     #[derive(Clone, Copy, PartialEq)]
     enum Run {
         Thai,
         Latin,
+        Cjk,
         Standard,
     }
     let kind = |c: char| {
@@ -68,6 +107,8 @@ pub fn fallback_pieces(line: &str, thai: bool, latin: bool) -> Result<Vec<Piece>
             Run::Thai
         } else if latin && latin_fallback(c) {
             Run::Latin
+        } else if cjk && is_cjk(c) {
+            Run::Cjk
         } else {
             Run::Standard
         }
@@ -101,6 +142,7 @@ pub fn fallback_pieces(line: &str, thai: bool, latin: bool) -> Result<Vec<Piece>
         .map(|(run, s)| match run {
             Run::Thai => shape_thai(&s).map(Piece::Shaped),
             Run::Latin => shape_latin(&s).map(Piece::Shaped),
+            Run::Cjk => shape_cjk(&s).map(Piece::Shaped),
             Run::Standard => Ok(Piece::Latin(s)),
         })
         .collect()
@@ -114,11 +156,11 @@ fn is_mark(c: char) -> bool {
 /// The width of `text` at `size` as [`fallback_pieces`] splits it, the standard font's pieces
 /// measured by `standard`. Text with nothing for the fallback faces, or that they can't shape, is
 /// measured by `standard` as a whole (drawing then reports why).
-pub fn fallback_width(text: &str, size: f64, thai: bool, latin: bool, standard: impl Fn(&str, f64) -> f64) -> f64 {
-    if !text.chars().any(|c| (thai && is_thai(c)) || (latin && latin_fallback(c))) {
+pub fn fallback_width(text: &str, size: f64, thai: bool, latin: bool, cjk: bool, standard: impl Fn(&str, f64) -> f64) -> f64 {
+    if !text.chars().any(|c| (thai && is_thai(c)) || (latin && latin_fallback(c)) || (cjk && is_cjk(c))) {
         return standard(text, size);
     }
-    match fallback_pieces(text, thai, latin) {
+    match fallback_pieces(text, thai, latin, cjk) {
         Ok(pieces) => pieces_width(&pieces, size, 0.0, standard),
         Err(_) => standard(text, size),
     }
@@ -155,6 +197,51 @@ pub fn thai_width(text: &str, size: f64, latin: impl Fn(&str, f64) -> f64) -> f6
     match thai_pieces(text) {
         Ok(pieces) => pieces_width(&pieces, size, 0.0, latin),
         Err(_) => latin(text, size),
+    }
+}
+
+/// Whether `c` is drawn by a mark's fallback faces rather than the page's standard font: Thai,
+/// CJK, or a [`latin_fallback`] letter of the bundled Inter face.
+pub fn mark_needs_face(c: char) -> bool {
+    is_thai(c) || latin_fallback(c) || is_cjk(c)
+}
+
+/// `line` split as a page mark (a header, a footer or a text watermark) draws it: its Thai, CJK
+/// and [`latin_fallback`] runs shaped, the rest left to the standard font. An error when a run
+/// can't be shaped — the mark is then refused as a whole, never half-drawn.
+pub fn mark_pieces(line: &str) -> Result<Vec<Piece>, GlyphError> {
+    fallback_pieces(line, true, true, true)
+}
+
+/// The width of `text` at `size` as [`mark_pieces`] splits it, the standard font's pieces
+/// measured by `standard`. Text with nothing for the fallback faces, or that they can't shape, is
+/// measured by `standard` as a whole (drawing then reports why).
+pub fn mark_width(text: &str, size: f64, standard: impl Fn(&str, f64) -> f64) -> f64 {
+    fallback_width(text, size, true, true, true, standard)
+}
+
+/// [`first_undrawable_in_line`] for a page mark, whose fallback faces also cover CJK and the
+/// bundled Inter face's letters.
+pub fn mark_undrawable_in_line(line: &str) -> Option<char> {
+    let fail = line.chars().any(mark_needs_face) && mark_pieces(line).is_err();
+    line.chars().find(|&c| if mark_needs_face(c) { fail } else { !crate::win_ansi_encodable(c) })
+}
+
+/// Why the mark text `text` can't be drawn: no fallback face this build has, a missing
+/// character, or glyphs too complex. For tools that refuse such text rather than write `?`;
+/// `None` when it all draws.
+pub fn mark_refusal(text: &str) -> Option<String> {
+    text.split(['\n', '\r']).filter(|l| l.chars().any(mark_needs_face)).find_map(|l| mark_pieces(l).err().map(|e| mark_message(e, l)))
+}
+
+/// The message for a [`mark_pieces`] failure on `line`, worded for the script whose run failed.
+pub fn mark_message(e: GlyphError, line: &str) -> String {
+    if line.chars().any(is_thai) && thai_pieces(line).is_err() {
+        thai_message(e, line)
+    } else if line.chars().any(is_cjk) {
+        cjk_message(e, line)
+    } else {
+        latin_message(e, line)
     }
 }
 
@@ -341,8 +428,10 @@ pub fn appearance_lines(lines: &[String], fonts: &mut Dict) -> (Vec<Vec<Piece>>,
 pub fn fallback_appearance_lines(lines: &[String], thai: bool, latin: bool, fonts: &mut Dict) -> (Vec<Vec<Piece>>, ShapedFonts) {
     let plain = |l: &String| vec![Piece::Latin(l.clone())];
     let needs = |c: char| (thai && is_thai(c)) || (latin && latin_fallback(c));
-    let pieces: Vec<Vec<Piece>> =
-        lines.iter().map(|l| if l.chars().any(needs) { fallback_pieces(l, thai, latin).unwrap_or_else(|_| plain(l)) } else { plain(l) }).collect();
+    let pieces: Vec<Vec<Piece>> = lines
+        .iter()
+        .map(|l| if l.chars().any(needs) { fallback_pieces(l, thai, latin, false).unwrap_or_else(|_| plain(l)) } else { plain(l) })
+        .collect();
     let prefix = if thai { "PCTh" } else { "PCLa" };
     match ShapedFonts::new(clusters(pieces.iter().map(Vec::as_slice)), shaped_glyph, &Dict::new(), fonts, prefix, &mut |o| o).map_err(|(e, _)| e) {
         Ok(shaped) => (pieces, shaped),
@@ -460,6 +549,7 @@ fn type3_font(clusters: &[&ShapedCluster], outlines: &HashMap<(ShapedScript, u32
                 ShapedScript::Hebrew => "Hebrew",
                 ShapedScript::Thai => "Thai",
                 ShapedScript::Latin => "Inter",
+                ShapedScript::Cjk(_) => "CJK",
             },
             |f| f.family,
         ),
@@ -593,10 +683,10 @@ mod tests {
         assert!(latin_fallback('Γ') && latin_fallback('ř') && latin_fallback('ж'));
         assert!(!latin_fallback('é') && !latin_fallback('a') && !latin_fallback('\n') && !latin_fallback('北') && !latin_fallback('ก'));
         // Text WinAnsi holds is one piece for the standard font, measured by it.
-        assert_eq!(fallback_pieces("Café (±)", false, true).unwrap(), [Piece::Latin("Café (±)".into())]);
-        assert_eq!(fallback_width("Café", 10.0, false, true, |s, size| s.chars().count() as f64 * size), 40.0);
+        assert_eq!(fallback_pieces("Café (±)", false, true, false).unwrap(), [Piece::Latin("Café (±)".into())]);
+        assert_eq!(fallback_width("Café", 10.0, false, true, false, |s, size| s.chars().count() as f64 * size), 40.0);
         // Greek words, with the standard font's space between them.
-        let pieces = fallback_pieces("Γειά σου", false, true).unwrap();
+        let pieces = fallback_pieces("Γειά σου", false, true, false).unwrap();
         assert!(
             matches!(&pieces[..], [Piece::Shaped(a), Piece::Latin(sp), Piece::Shaped(b)] if sp == " " && a.len() == 4 && b.len() == 3),
             "{pieces:?}"
@@ -604,18 +694,18 @@ mod tests {
         let text: String = clusters([pieces.as_slice()]).map(|c| c.text.as_str()).collect();
         assert_eq!(text, "Γειάσου", "each character copies once");
         assert!(clusters([pieces.as_slice()]).all(|c| c.script == ShapedScript::Latin && c.advance > 0.0));
-        assert!(fallback_width("Γειά", 10.0, false, true, |_, _| 0.0) > 0.0);
+        assert!(fallback_width("Γειά", 10.0, false, true, false, |_, _| 0.0) > 0.0);
         // Mixed: the Latin stays the standard font's.
-        let mixed = fallback_pieces("Name: Γειά ok", false, true).unwrap();
+        let mixed = fallback_pieces("Name: Γειά ok", false, true, false).unwrap();
         assert!(matches!(&mixed[..], [Piece::Latin(a), Piece::Shaped(_), Piece::Latin(b)] if a == "Name: " && b == " ok"), "{mixed:?}");
         // A combining accent the standard font lacks takes its letter with it.
-        let accent = fallback_pieces("Cafe\u{301}!", false, true).unwrap();
+        let accent = fallback_pieces("Cafe\u{301}!", false, true, false).unwrap();
         assert!(
             matches!(&accent[..], [Piece::Latin(a), Piece::Shaped(c), Piece::Latin(b)] if a == "Caf" && b == "!" && c.iter().map(|c| c.text.as_str()).collect::<String>() == "e\u{301}"),
             "{accent:?}"
         );
         // Without `latin`, nothing changes.
-        assert_eq!(fallback_pieces("Γειά", false, false).unwrap(), [Piece::Latin("Γειά".into())]);
+        assert_eq!(fallback_pieces("Γειά", false, false, false).unwrap(), [Piece::Latin("Γειά".into())]);
         // The fonts are built under PCLa names, and a character no face here has stays `?`.
         let mut fonts = Dict::new();
         let (lines, shaped) = fallback_appearance_lines(&["Γειά 北".to_string()], false, true, &mut fonts);

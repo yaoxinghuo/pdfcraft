@@ -147,7 +147,7 @@ impl TextBox {
         };
         let latin = !self.font.as_ref().is_some_and(|enc| can_show(enc, false));
         let font = self.font.as_ref().filter(|enc| can_show(enc, latin)).unwrap_or(&FontText::WinAnsi);
-        let width_of = |t: &str, size: f64| shaped_text::fallback_width(t, size, false, latin, |s, size| font.width(s, size));
+        let width_of = |t: &str, size: f64| shaped_text::fallback_width(t, size, false, latin, false, |s, size| font.width(s, size));
         // The smallest an automatic size goes ([`auto_text_size_by`]).
         let size = self.size.unwrap_or(4.0);
         if self.multiline {
@@ -859,7 +859,7 @@ fn field_appearance_fit(doc: &Document, f: &Field, w: &Widget, values: &[String]
         None => ("Helv".to_string(), helvetica(), FontText::WinAnsi),
     };
     let width_of = |text: &str, size: f64| {
-        if thai || latin { shaped_text::fallback_width(text, size, thai, latin, |s, size| enc.width(s, size)) } else { enc.width(text, size) }
+        if thai || latin { shaped_text::fallback_width(text, size, thai, latin, false, |s, size| enc.width(s, size)) } else { enc.width(text, size) }
     };
     // How far a line's ink reaches below and above its baseline (em), where Thai stacks or
     // descenders reach past the form font's (Helvetica's) -0.207 and 0.718; `None` otherwise.

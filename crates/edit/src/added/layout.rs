@@ -306,6 +306,10 @@ pub(super) fn shaped_layout(t: &AddedText, line: &str, rtl: bool) -> Result<(Vec
                     ShapedScript::Latin => {
                         pdfcraft_fonts::shape_latin(&s).map_err(|e| EditError::Invalid(pdfcraft_fonts::shaped_text::latin_message(e, &s)))?
                     }
+                    // Not a script this layout splits out either; shaped as such all the same.
+                    ShapedScript::Cjk(_) => {
+                        pdfcraft_fonts::shape_cjk(&s).map_err(|e| EditError::Invalid(pdfcraft_fonts::shaped_text::cjk_message(e, &s)))?
+                    }
                 };
                 Piece::Shaped(shaped)
             } else if run_rtl {

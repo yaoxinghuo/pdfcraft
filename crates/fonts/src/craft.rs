@@ -135,6 +135,13 @@ pub fn document_japanese_fonts_for_style(serif: bool, bold: bool) -> Vec<&'stati
     document_faces(CRAFT_FONTS, serif, bold)
 }
 
+/// The CJK faces a generated face (a page mark's Type 3 fonts, say) falls back across, in
+/// preference order: the `Hans` faces first, so Simplified Chinese text keeps its Chinese forms,
+/// then the `Jpan` faces, which hold kana and the shared Han glyphs. Empty without craft-fonts.
+pub fn document_cjk_fonts() -> Vec<&'static EmbeddedFace> {
+    order_cjk(CRAFT_FONTS.iter(), true)
+}
+
 /// The scripts the bundled Inter faces are for.
 static LATIN_SCRIPTS: &[&str] = &["Latn", "Cyrl", "Grek"];
 

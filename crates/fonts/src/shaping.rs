@@ -32,6 +32,10 @@ pub enum ShapedScript {
     /// ([`crate::document_latin_fonts`]), which every build has: for the ones WinAnsiEncoding
     /// lacks, beside the standard font that draws the rest.
     Latin,
+    /// A CJK face of [`crate::document_cjk_fonts`], by its index: Han, kana and hangul text,
+    /// drawn one character per cluster by [`shape_cjk`] (CJK needs no OpenType shaping), with
+    /// per-character fallback across the embedded faces.
+    Cjk(u8),
 }
 
 impl ShapedScript {
@@ -41,6 +45,7 @@ impl ShapedScript {
             Self::Hebrew => crate::document_hebrew_font(false),
             Self::Thai => crate::document_thai_font(),
             Self::Latin => crate::document_latin_fonts(false).into_iter().next(),
+            Self::Cjk(i) => crate::document_cjk_fonts().get(usize::from(i)).copied(),
         }
     }
 }
@@ -55,6 +60,9 @@ fn face(script: ShapedScript) -> Option<&'static (FontRef<'static>, ShaperData)>
         ShapedScript::Hebrew => &HEBREW,
         ShapedScript::Thai => &THAI,
         ShapedScript::Latin => &LATIN,
+        // CJK faces are many and per-cluster; `cjk_fonts` resolves them instead, so `face` is
+        // never asked for one (and `shape_script` reports `NoFont` before reaching here).
+        ShapedScript::Cjk(_) => return None,
     };
     cache
         .get_or_init(|| {
@@ -63,6 +71,13 @@ fn face(script: ShapedScript) -> Option<&'static (FontRef<'static>, ShaperData)>
             Some((font, data))
         })
         .as_ref()
+}
+
+/// The parsed document CJK faces ([`crate::document_cjk_fonts`], same index order), once: CJK is
+/// shaped per character straight from the character map, so no `ShaperData` is kept.
+fn cjk_fonts() -> &'static [FontRef<'static>] {
+    static FONTS: OnceLock<Vec<FontRef<'static>>> = OnceLock::new();
+    FONTS.get_or_init(|| crate::document_cjk_fonts().iter().filter_map(|f| FontRef::new(f.bytes).ok()).collect())
 }
 
 /// Whether the Arabic document face has a glyph for `c` (false without the face).
@@ -110,6 +125,57 @@ pub fn shape_latin(text: &str) -> Result<Vec<ShapedCluster>, GlyphError> {
     shape_script(text, false, ShapedScript::Latin)
 }
 
+/// Whether a CJK document face has a glyph for `c` (false with no CJK face at all).
+pub fn cjk_has(c: char) -> bool {
+    cjk_fonts().iter().any(|font| font.charmap().map(c).is_some_and(|g| g.to_u32() != 0))
+}
+
+/// A character joiner for a CJK glyph choice: the Unicode variation selectors.
+fn is_variation_selector(c: char) -> bool {
+    matches!(u32::from(c), 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
+}
+
+/// Shape a left-to-right run of CJK `text`, one cluster per character (a variation selector
+/// joins its base character). CJK needs no OpenType shaping, so each character is mapped
+/// directly: the first of [`crate::document_cjk_fonts`] with its glyph draws it, which is the
+/// per-character face fallback the faces are ordered for. [`GlyphError::NoFont`] without a CJK
+/// face; [`GlyphError::Missing`] when none has a character.
+pub fn shape_cjk(text: &str) -> Result<Vec<ShapedCluster>, GlyphError> {
+    let fonts = cjk_fonts();
+    if fonts.is_empty() {
+        return Err(GlyphError::NoFont);
+    }
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let vs = chars.next_if(|&n| is_variation_selector(n));
+        let mut drawn = None;
+        for (i, font) in fonts.iter().enumerate() {
+            let Ok(i) = u8::try_from(i) else { break };
+            let map = font.charmap();
+            let gid = match vs.and_then(|v| map.map_variant(c, v)) {
+                Some(skrifa::charmap::MapVariant::Variant(g)) => Some(g),
+                _ => map.map(c),
+            };
+            let Some(gid) = gid.filter(|g| g.to_u32() != 0) else { continue };
+            let scale = 1.0 / font.metrics(Size::unscaled(), LocationRef::default()).units_per_em.max(1) as f64;
+            let advance = font.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(gid).unwrap_or(0.0) as f64 * scale;
+            if !advance.is_finite() || !(0.0..=8.0).contains(&advance) {
+                continue;
+            }
+            drawn = Some((i, gid, advance));
+            break;
+        }
+        let Some((i, gid, advance)) = drawn else { return Err(GlyphError::Missing) };
+        let mut text = c.to_string();
+        if let Some(v) = vs {
+            text.push(v);
+        }
+        out.push(ShapedCluster { script: ShapedScript::Cjk(i), glyphs: vec![(gid.to_u32(), [0.0, 0.0])], advance, text });
+    }
+    Ok(out)
+}
+
 /// The scripts the bundled face's runs are shaped as.
 #[derive(Clone, Copy, PartialEq)]
 enum LatinRun {
@@ -146,11 +212,13 @@ fn shape_script(text: &str, rtl: bool, kind: ShapedScript) -> Result<Vec<ShapedC
             LatinRun::Cyrillic => script::CYRILLIC,
             LatinRun::Latin => script::LATIN,
         },
+        // Unreached: `face` reports `NoFont` for a CJK script above.
+        ShapedScript::Cjk(_) => script::UNKNOWN,
     });
     // Preserve the historical Arabic per-character mapping; Hebrew, Thai and Latin marks stay with their base.
     buffer.set_cluster_level(match kind {
         ShapedScript::Arabic => BufferClusterLevel::Characters,
-        ShapedScript::Hebrew | ShapedScript::Thai | ShapedScript::Latin => BufferClusterLevel::MonotoneGraphemes,
+        ShapedScript::Hebrew | ShapedScript::Thai | ShapedScript::Latin | ShapedScript::Cjk(_) => BufferClusterLevel::MonotoneGraphemes,
     });
     let shaped = shaper.shape(buffer, ShapeOptions::new());
     // Clusters are byte offsets into `text`; a cluster shows the characters up to the next one.
@@ -190,6 +258,11 @@ pub fn arabic_glyph(id: u32) -> Result<GlyphOutline, GlyphError> {
 
 /// A bounded outline from the same face that produced the shaped glyph id.
 pub fn shaped_glyph(script: ShapedScript, id: u32) -> Result<GlyphOutline, GlyphError> {
+    // A CJK cluster carries its face's index, not a single cached face.
+    if let ShapedScript::Cjk(i) = script {
+        let font = cjk_fonts().get(usize::from(i)).ok_or(GlyphError::NoFont)?;
+        return glyph(font, id);
+    }
     let (font, _) = face(script).ok_or(GlyphError::NoFont)?;
     glyph(font, id)
 }
