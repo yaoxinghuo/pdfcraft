@@ -20,3 +20,8 @@ AWS_LC_SYS_CFLAGS = "-DBORINGSSL_NO_STATIC_INITIALIZER"
 # already in the environment wins (CI sets its own), and a missing checkout only gives the
 # "building without craft-fonts" warning.
 CRAFT_FONTS_DIR = { value = "../craft-fonts", relative = true }
+
+# Personal-fork addition: same auto-detection for the craft-i18n catalogs (interface
+# translations), which upstream leaves to CI. A checkout at ../craft-i18n (see craft-i18n.rev for
+# the pinned commit) embeds the translated interfaces; without it the build is English only.
+CRAFT_I18N_DIR = { value = "../craft-i18n", relative = true }

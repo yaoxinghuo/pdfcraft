@@ -27,6 +27,13 @@ jobs:
           # Same pinned revision as .github/workflows/release.yml.
           ref: b076417b5880bd4154bd22f00695b1d28c6bea83
           path: craft-fonts
+      - name: Check out craft-i18n (interface translations; without them the build is English only)
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          # Same pinned revision as craft-i18n.rev.
+          ref: 866aff71dd63d8369eb100b9c432b5af1400c22a
+          path: craft-i18n
       - name: Install WiX (MSI packaging)
         run: dotnet tool install --global wix --version 5.0.2
       - name: Package (x64, unsigned)
@@ -34,6 +41,8 @@ jobs:
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
+          CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
+          CRAFT_I18N_REQUIRED: "1"
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           PDFCRAFT_BUILD_LABEL: dev.${{ github.run_number }}
         run: packaging/windows/package.ps1 -Arch x64
